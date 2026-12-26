@@ -127,11 +127,11 @@ async function ensureRingInitialized() {
   recentRing.initialized = true;
   try {
     const db = await getAdapter();
-    const rows = db.all(`SELECT timestamp, provider, model, connectionId, apiKey, endpoint, cost, status, tokens FROM usageHistory ORDER BY id DESC LIMIT ?`, [RING_CAP]);
+    const rows = db.all(`SELECT timestamp, provider, model, connectionId, apiKey, endpoint, cost, status, tokens, meta FROM usageHistory ORDER BY id DESC LIMIT ?`, [RING_CAP]);
     recentRing.items = rows.reverse().map((r) => ({
       timestamp: r.timestamp, provider: r.provider, model: r.model, connectionId: r.connectionId,
       apiKey: r.apiKey, endpoint: r.endpoint, cost: r.cost, status: r.status,
-      tokens: parseJson(r.tokens, {}),
+      tokens: parseJson(r.tokens, {}), meta: r.meta,
     }));
   } catch {}
 }
@@ -179,7 +179,7 @@ export function trackPendingRequest(model, provider, connectionId, started, erro
   }
 
   if (!group) {
-    group = { provider, requests: new Set() };
+    group = { provider, model, connectionId, requests: new Set() };
     pendingGroups.set(key, group);
   }
   const modelKey = provider ? `${model} (${provider})` : model;
@@ -219,26 +219,34 @@ export function trackPendingRequest(model, provider, connectionId, started, erro
     touch() {
       if (group.requests.has(finish)) timer.refresh?.();
     },
+    setEffort(value) {
+      if (group.requests.has(finish) && finish.effort !== value) {
+        finish.effort = value;
+        scheduleStatsEvent("pending");
+      }
+    },
   };
 }
 
-export async function getActiveRequests() {
-  const activeRequests = [];
-  const connectionMap = await getConnectionMapCached();
-
-  for (const [connectionId, models] of Object.entries(pendingRequests.byAccount)) {
-    for (const [modelKey, count] of Object.entries(models)) {
-      if (count > 0) {
-        const accountName = connectionMap[connectionId] || `Account ${connectionId.slice(0, 8)}...`;
-        const match = modelKey.match(/^(.*) \((.*)\)$/);
-        activeRequests.push({
-          model: match ? match[1] : modelKey,
-          provider: match ? match[2] : "unknown",
-          account: accountName, count,
-        });
-      }
+function activeByEffort(connectionMap) {
+  const rows = [];
+  for (const group of pendingGroups.values()) {
+    const counts = new Map();
+    for (const finish of group.requests) {
+      counts.set(finish.effort, (counts.get(finish.effort) || 0) + 1);
+    }
+    const id = group.connectionId;
+    const account = connectionMap[id] || (id ? `Account ${id.slice(0, 8)}...` : "");
+    for (const [effort, count] of counts) {
+      rows.push({ model: group.model, provider: group.provider, account, effort, count });
     }
   }
+  return rows;
+}
+
+export async function getActiveRequests() {
+  const connectionMap = await getConnectionMapCached();
+  const activeRequests = activeByEffort(connectionMap);
 
   await ensureRingInitialized();
   const recentRequests = buildRecentRequests(
@@ -254,6 +262,7 @@ function buildRecentRequests(rows) {
   const recent = [];
   for (const row of rows) {
     const { timestamp, model } = row;
+    const effort = row.effort ?? parseJson(row.meta, {})?.effort;
     const provider = row.provider || "";
     const tokens = parseJson(row.tokens, {}) || {};
     const promptTokens = tokens.prompt_tokens || tokens.input_tokens || 0;
@@ -263,13 +272,13 @@ function buildRecentRequests(rows) {
     if (!IMAGE_GENERATION_ENDPOINT.test(row.endpoint)) {
       if (promptTokens === 0 && completionTokens === 0) continue;
       const minute = timestamp ? timestamp.slice(0, 16) : "";
-      const key = `${model}|${provider}|${promptTokens}|${completionTokens}|${minute}`;
+      const key = `${model}|${provider}|${effort || ""}|${promptTokens}|${completionTokens}|${minute}`;
       if (seen.has(key)) continue;
       seen.add(key);
     }
 
     recent.push({
-      timestamp, model, provider, promptTokens, completionTokens,
+      timestamp, model, provider, effort, promptTokens, completionTokens,
       cachedTokens: tokens.cached_tokens || tokens.cache_read_input_tokens || 0,
       status: row.status || "ok",
     });
@@ -325,7 +334,7 @@ export async function saveRequestUsage(entry) {
           entry.timestamp, entry.provider || null, entry.model || null,
           entry.connectionId || null, entry.apiKey || null, entry.endpoint || null,
           promptTokens, completionTokens, entry.cost || 0, entry.status || "ok",
-          stringifyJson(tokens), stringifyJson({}),
+          stringifyJson(tokens), stringifyJson({ effort: entry.effort }),
         ]
       );
 
@@ -447,7 +456,7 @@ export async function getUsageStats(period = "all", keyId = null) {
   const pending = selected ? { byAccount: {}, byModel: {} } : pendingRequests;
 
   // recentRequests from live history (last 100 entries enough for 20 deduped)
-  const recentRows = db.all(`SELECT timestamp, provider, model, endpoint, tokens, status FROM usageHistory
+  const recentRows = db.all(`SELECT timestamp, provider, model, endpoint, tokens, status, meta FROM usageHistory
     ${selected ? "WHERE apiKey = ?" : ""} ORDER BY id DESC LIMIT 100`, keyParams);
   const recentRequests = buildRecentRequests(recentRows);
 
@@ -463,19 +472,7 @@ export async function getUsageStats(period = "all", keyId = null) {
   };
 
   // Active requests
-  for (const [connectionId, models] of Object.entries(pending.byAccount)) {
-    for (const [modelKey, count] of Object.entries(models)) {
-      if (count > 0) {
-        const accountName = connectionMap[connectionId] || `Account ${connectionId.slice(0, 8)}...`;
-        const match = modelKey.match(/^(.*) \((.*)\)$/);
-        stats.activeRequests.push({
-          model: match ? match[1] : modelKey,
-          provider: match ? match[2] : "unknown",
-          account: accountName, count,
-        });
-      }
-    }
-  }
+  if (!selected) stats.activeRequests = activeByEffort(connectionMap);
 
   // last10Minutes — query 10min window
   const now = new Date();
@@ -828,11 +825,11 @@ function formatLogDate(date = new Date()) {
 // No-op: request log is now derived from usageHistory table on read.
 export async function appendRequestLog() {}
 
-export async function getRecentLogs(limit = 200) {
+export async function getRecentLogs(limit = 200, withEffort = false) {
   try {
     const db = await getAdapter();
     const rows = db.all(
-      `SELECT timestamp, provider, model, connectionId, promptTokens, completionTokens, status, tokens FROM usageHistory ORDER BY id DESC LIMIT ?`,
+      `SELECT timestamp, provider, model, connectionId, promptTokens, completionTokens, status, tokens, meta FROM usageHistory ORDER BY id DESC LIMIT ?`,
       [limit],
     );
     if (!rows.length) return [];
@@ -852,7 +849,8 @@ export async function getRecentLogs(limit = 200) {
       const tk = r.tokens ? parseJson(r.tokens, {}) : {};
       const sent = r.promptTokens ?? tk.prompt_tokens ?? "-";
       const received = r.completionTokens ?? tk.completion_tokens ?? "-";
-      return `${ts} | ${m} | ${p} | ${account} | ${sent} | ${received} | ${r.status || "-"}`;
+      const effortSuffix = withEffort ? ` | ${parseJson(r.meta, {})?.effort || "—"}` : "";
+      return `${ts} | ${m} | ${p} | ${account} | ${sent} | ${received} | ${r.status || "-"}${effortSuffix}`;
     });
   } catch (e) {
     console.error("[usageRepo] getRecentLogs failed:", e.message);

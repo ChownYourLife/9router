@@ -126,13 +126,14 @@ export function createSSEStream(options = {}) {
     if (hasValidUsage(finalUsage)) {
       logUsage(isPassthrough ? provider : (state?.provider || targetFormat), finalUsage, model, connectionId, apiKey);
     } else {
-      appendRequestLog({ model, provider, connectionId, tokens: null, status: "200 OK" }).catch(() => { });
+      appendRequestLog({ model, provider, connectionId, tokens: null, status: state?.promptError ? "400 Bad Request" : "200 OK" }).catch(() => { });
     }
 
     if (onStreamComplete) {
       onStreamComplete({
         content: accumulatedContent,
-        thinking: accumulatedThinking
+        thinking: accumulatedThinking,
+        error: state?.promptError
       }, finalUsage, ttftAt);
     }
   };
@@ -151,9 +152,29 @@ export function createSSEStream(options = {}) {
     finalizeStream();
   };
 
+  // shortcut: 9Router 0.6.5 Responses adapter only. Remove once upstream forwards promptFeedback.
+  const sendPromptBlock = (chunk, controller) => {
+    if (provider !== "antigravity" || sourceFormat !== FORMATS.OPENAI_RESPONSES || state?.completedSent) return false;
+    const reason = (chunk?.response ?? chunk)?.promptFeedback?.blockReason;
+    if (!reason || reason === "BLOCK_REASON_UNSPECIFIED") return false;
+    const label = /^[A-Z_]{1,48}$/.test(reason) ? reason : "OTHER";
+    state.promptError = `Antigravity blocked this prompt (${label}). Remove any credentials or sensitive details and try again.`;
+    const response = {
+      id: state.responseId || `resp_${Date.now()}`,
+      status: "failed",
+      error: { type: "invalid_request_error", code: "invalid_prompt", message: state.promptError },
+    };
+    const data = { type: "response.failed", sequence_number: ++state.seq, response };
+    controller.enqueue(sharedEncoder.encode(formatSSE({ event: data.type, data }, sourceFormat)));
+    state.completedSent = true;
+    finalizeStream();
+    return true;
+  };
+
   return new TransformStream({
     transform(chunk, controller) {
       if (!ttftAt) ttftAt = Date.now();
+      if (state?.promptError) return;
       const text = decoder.decode(chunk, { stream: true });
       buffer += text;
       reqLogger?.appendProviderChunk?.(text);
@@ -329,6 +350,7 @@ export function createSSEStream(options = {}) {
 
         const parsed = parseSSELine(trimmed, targetFormat);
         if (!parsed) continue;
+        if (sendPromptBlock(parsed, controller)) return;
 
         // Responses API same-format passthrough: preserve event framing + track terminal state
         const isOpenAIResponsesStream = targetFormat === FORMATS.OPENAI_RESPONSES;
@@ -489,6 +511,7 @@ export function createSSEStream(options = {}) {
       const evtSummary = Object.entries(eventTypeCounts).map(([k, v]) => `${k}=${v}`).join(",") || "none";
       dbg("SSE", `flush | provider=${provider} | model=${model} | recvLines=${sseLineCount} | emitted=${sseEmittedCount} | events=[${evtSummary}]`);
       try {
+        if (state?.promptError) return;
         const remaining = decoder.decode();
         if (remaining) buffer += remaining;
 
@@ -533,6 +556,7 @@ export function createSSEStream(options = {}) {
           // but it is the real final chunk — it holds finish_reason and the token
           // counts — so it has to go through.
           const isDoneSentinel = parsed?.done && targetFormat !== FORMATS.OLLAMA;
+          if (parsed && !isDoneSentinel && sendPromptBlock(parsed, controller)) return;
           if (parsed && !isDoneSentinel) {
             // Same accumulation the transform loop does, so finalizeStream() can
             // log a tail chunk's tokens instead of falling back to null.

@@ -16,7 +16,7 @@ import { handleBypassRequest } from "../utils/bypassHandler.js";
 import { trackPendingRequest, appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
 import { getExecutor } from "../executors/index.js";
 import { supportsGrokCliReasoningEffort } from "../config/grokCli.js";
-import { buildRequestDetail, extractRequestConfig } from "./chatCore/requestDetail.js";
+import { buildRequestDetail, extractRequestConfig, routedEffort } from "./chatCore/requestDetail.js";
 import { handleForcedSSEToJson } from "./chatCore/sseToJsonHandler.js";
 import { handleNonStreamingResponse } from "./chatCore/nonStreamingHandler.js";
 import { handleStreamingResponse, buildOnStreamComplete } from "./chatCore/streamingHandler.js";
@@ -54,7 +54,7 @@ export function stripContinuityFields(body) {
  * @param {string} options.sourceFormatOverride - Override detected source format (e.g. "openai-responses")
  */
 export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides }) {
-  const { provider, model } = modelInfo;
+  let { provider, model } = modelInfo;
   const requestStartTime = Date.now();
   // Stable per-session color so all lines of one CLI conversation share a tag
   const sessionSeed = (() => {
@@ -103,6 +103,9 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
   const targetFormat = useTransport?.format || modelTargetFormat || getTargetFormat(provider, credentials);
   if (useTransport && credentials) credentials.runtimeTransport = useTransport;
   const stripList = getModelStrip(alias, model);
+  // Local patch (astra-max): respect explicit reasoning.effort for chatgpt gpt-6*-astra.
+  const planAstra = provider === "chatgpt" && /^gpt-6(?:\.\d+)?-astra$/.test(stripThinkingSuffix(model));
+  if (planAstra && body.reasoning?.effort) providerThinking = null;
 
   // Inject provider-level thinking config override (only if client hasn't set)
   // on/off → extended type (body.thinking), none/low/medium/high → effort type (body.reasoning_effort)
@@ -242,6 +245,13 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
   const finalFormat = passthrough ? sourceFormat : targetFormat;
 
   // Request line: one correlated summary (fmt + thinking + counts + account)
+  if (planAstra) {
+    model = stripThinkingSuffix(model);
+    if (translatedBody.reasoning_effort) {
+      translatedBody.reasoning = { ...translatedBody.reasoning, effort: translatedBody.reasoning_effort };
+      delete translatedBody.reasoning_effort;
+    }
+  }
   if (log?.line) {
     const clientModel = clientRawRequest?.body?.model || `${provider}/${model}`;
     const msgN = translatedBody.messages?.length || translatedBody.input?.length || translatedBody.contents?.length || body.messages?.length || body.input?.length || 0;
@@ -436,6 +446,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
     providerUrl = result.url;
     providerHeaders = result.headers;
     finalBody = result.transformedBody;
+    pending?.setEffort?.(routedEffort(finalBody));
     providerResponseFormat = result.responseFormat || targetFormat;
     const renamedToolNames = takeRenamedToolNames(translatedBody);
     if (renamedToolNames?.size) {
@@ -507,6 +518,8 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
           if (retryResult.response.ok) {
             providerResponse = retryResult.response;
             providerUrl = retryResult.url;
+            finalBody = retryResult.transformedBody;
+            pending?.setEffort?.(routedEffort(finalBody));
             providerResponseFormat = retryResult.responseFormat || targetFormat;
           }
         } catch { log?.warn?.("TOKEN", `${provider.toUpperCase()} | retry after refresh failed`); }

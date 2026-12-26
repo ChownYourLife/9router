@@ -75,6 +75,8 @@ const PATTERN_THINKING = [
   { provider: "antigravity", pattern: "*claude*opus-5.5*", levels: AG_CLAUDE_5_5_LEVELS },
   { pattern: "*claude*4.6*", levels: CLAUDE_NO_XHIGH },
   { pattern: "*claude*4-6*", levels: CLAUDE_NO_XHIGH },
+  { provider: "chatgpt", pattern: "gpt-6*-astra", levels: CODEX_GPT_5_6_LEVELS },
+  { provider: "cgt", pattern: "gpt-6*-astra", levels: CODEX_GPT_5_6_LEVELS },
   { provider: "codex", pattern: "*gpt-6*", levels: CODEX_GPT_5_6_LEVELS },
   { provider: "codex", pattern: "*gpt-5.6-sol*", levels: [...CODEX_GPT_5_6_LEVELS, "ultra"] },
   { provider: "codex", pattern: "*gpt-5.6-terra*", levels: [...CODEX_GPT_5_6_LEVELS, "ultra"] },

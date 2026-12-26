@@ -221,7 +221,23 @@ function TimeAgo({ timestamp }) {
   return <>{timeAgo(timestamp)}</>;
 }
 
-function RecentRequests({ requests = [] }) {
+function effortLabel(value) {
+  if (!value) return <span className="text-text-muted" title="No effort recorded">—</span>;
+  const label = value === "xhigh" ? "XHigh" : value.endsWith(" tokens") ? value : value[0].toUpperCase() + value.slice(1);
+  return (
+    <span
+      data-routed-effort={value}
+      title={`Sent to provider · ${label}`}
+      className="inline-flex rounded border border-border bg-surface-2 font-medium text-text-main whitespace-nowrap"
+      style={{ fontSize: "11px", lineHeight: "16px", padding: "0 5px" }}
+    >
+      {label}
+    </span>
+  );
+}
+
+function RecentRequests({ requests: recent = [], active = [] }) {
+  const requests = [...active, ...recent];
   return (
     <Card className="flex min-w-0 flex-col overflow-hidden" padding="sm" style={{ height: 480 }}>
       {/* Header */}
@@ -232,31 +248,42 @@ function RecentRequests({ requests = [] }) {
       {!requests.length ? (
         <div className="flex-1 flex items-center justify-center text-text-muted text-sm">No requests yet.</div>
       ) : (
-        <div className="flex-1 overflow-y-auto">
-          <table className="w-full min-w-[300px] border-collapse text-xs">
+        <div className="flex-1 overflow-auto">
+          <table className="w-full border-collapse text-xs" style={{ minWidth: 315 }}>
             <thead className="sticky top-0 bg-bg z-10">
               <tr className="border-b border-border">
                 <th className="py-1.5 text-left font-semibold text-text-muted w-2"></th>
                 <th className="py-1.5 text-left font-semibold text-text-muted">Model</th>
+                <th className="py-1.5 text-left font-semibold text-text-muted" style={{ paddingInline: "8px" }} title="Reasoning effort or token budget sent to the provider">Effort</th>
                 <th className="py-1.5 text-right font-semibold text-text-muted whitespace-nowrap">In / Out</th>
                 <th className="py-1.5 text-right font-semibold text-text-muted">When</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border/50">
               {requests.map((r, i) => {
+                const live = i < active.length;
                 const ok = !r.status || r.status === "ok" || r.status === "success";
                 return (
                   <tr key={i} className="hover:bg-surface-2 transition-colors">
                     <td className="py-1.5">
-                      <span className={`block w-1.5 h-1.5 rounded-full ${ok ? "bg-success" : "bg-error"}`} />
+                      <span className={`block w-1.5 h-1.5 rounded-full ${live ? "bg-primary" : ok ? "bg-success" : "bg-error"}`} />
                     </td>
-                    <td className="py-1.5 font-mono truncate max-w-[120px]" title={r.model}>{r.model}</td>
-                    <td className="py-1.5 text-right whitespace-nowrap">
-                      <span className="text-primary">{fmt(r.promptTokens)}↑</span>
-                      {" "}
-                      <span className="text-success">{fmt(r.completionTokens)}↓</span>
-                    </td>
-                    <td className="py-1.5 text-right text-text-muted whitespace-nowrap"><TimeAgo timestamp={r.timestamp} /></td>
+                    <td className="py-1.5 font-mono truncate max-w-[120px]" style={{ maxWidth: "clamp(94px,10vw,168px)" }} title={r.model}>{r.model}</td>
+                    <td style={{ paddingInline: "8px" }}>{effortLabel(r.effort)}</td>
+                    {live ? (
+                      <td className="py-1.5 text-right text-primary font-medium" colSpan={2}>
+                        {r.count > 1 ? `Live ×${r.count}` : "Live"}
+                      </td>
+                    ) : (
+                      <td className="py-1.5 text-right whitespace-nowrap">
+                        <span className="text-primary">{fmt(r.promptTokens)}↑</span>
+                        {" "}
+                        <span className="text-success">{fmt(r.completionTokens)}↓</span>
+                      </td>
+                    )}
+                    {!live && (
+                      <td className="py-1.5 text-right text-text-muted whitespace-nowrap"><TimeAgo timestamp={r.timestamp} /></td>
+                    )}
                   </tr>
                 );
               })}
@@ -413,13 +440,14 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
       queued = null;
       if (!data) return;
 
-      const pendingKey = JSON.stringify(data.pending ?? {});
+      const pendingKey = JSON.stringify([data.pending, data.activeRequests]);
       const recentKey = JSON.stringify(data.recentRequests ?? []);
       const errorProvider = data.errorProvider ?? "";
       const patch = {};
       if (pendingKey !== lastPendingKey) {
         lastPendingKey = pendingKey;
         patch.pending = data.pending;
+        patch.activeRequests = data.activeRequests;
       }
       if (recentKey !== lastRecentKey) {
         lastRecentKey = recentKey;
@@ -627,7 +655,10 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
         activeProviders={activeProviders}
         errorProvider={liveStats?.errorProvider ?? periodStats?.errorProvider ?? ""}
       />
-      <RecentRequests requests={liveStats?.recentRequests ?? periodStats?.recentRequests ?? []} />
+      <RecentRequests
+        requests={liveStats?.recentRequests ?? periodStats?.recentRequests ?? []}
+        active={liveStats?.activeRequests ?? periodStats?.activeRequests ?? []}
+      />
     </div>
   );
 

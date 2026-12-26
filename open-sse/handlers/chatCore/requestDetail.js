@@ -80,9 +80,25 @@ export function extractUsageFromResponse(responseBody) {
   return null;
 }
 
+export function routedEffort(payload) {
+  const b = payload?.params ?? payload;
+  const google = (b?.request ?? b)?.generationConfig?.thinkingConfig;
+  for (const v of [b?.reasoning?.effort, b?.reasoning_effort, b?.output_config?.effort, google?.thinkingLevel]) {
+    if (typeof v === "string" && /^(none|off|minimal|low|medium|high|xhigh|max|ultra|auto|adaptive)$/i.test(v.trim())) {
+      return v.trim().toLowerCase();
+    }
+  }
+  const budget = google?.thinkingBudget ?? b?.thinking?.budget_tokens;
+  if (budget === -1) return "auto";
+  if (Number.isSafeInteger(budget) && budget >= 0) return budget === 0 ? "none" : `${budget} tokens`;
+  if (b?.thinking?.type === "disabled" || b?.enable_thinking === false) return "none";
+  if (b?.thinking?.type === "adaptive") return "adaptive";
+}
+
 export function buildRequestDetail(base, overrides = {}) {
   return {
     provider: base.provider || "unknown",
+    effort: routedEffort(base.providerRequest),
     model: base.model || "unknown",
     connectionId: base.connectionId || undefined,
     timestamp: new Date().toISOString(),
@@ -116,7 +132,7 @@ export function formatDoneLine({ usage, latency }) {
   return `DONE ${latency?.total ?? 0}ms${ttftStr} · ${inStr} · OUT ${outTok}`;
 }
 
-export function saveUsageStats({ provider, model, tokens, connectionId, apiKey, endpoint, label = "USAGE", silent = false }) {
+export function saveUsageStats({ provider, model, effort, tokens, connectionId, apiKey, endpoint, label = "USAGE", silent = false }) {
   if (!tokens || typeof tokens !== "object") return;
 
   const inTokens = tokens.input_tokens ?? tokens.prompt_tokens ?? 0;
@@ -140,6 +156,7 @@ export function saveUsageStats({ provider, model, tokens, connectionId, apiKey, 
   saveRequestUsage({
     provider: provider || "unknown",
     model: model || "unknown",
+    effort,
     tokens: normalized,
     timestamp: new Date().toISOString(),
     connectionId: connectionId || undefined,

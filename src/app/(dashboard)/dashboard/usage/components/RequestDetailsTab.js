@@ -9,6 +9,21 @@ import { cn } from "@/shared/utils/cn";
 import { AI_PROVIDERS, getProviderByAlias } from "@/shared/constants/providers";
 import { getInputTokens, getOutputTokens, getCachedTokens, getCacheCreationTokens } from "./tokenDisplay";
 
+function effortLabel(value) {
+  if (!value) return <span className="text-text-muted" title="No effort recorded">—</span>;
+  const label = value === "xhigh" ? "XHigh" : value.endsWith(" tokens") ? value : value[0].toUpperCase() + value.slice(1);
+  return (
+    <span
+      data-routed-effort={value}
+      title={`Sent to provider · ${label}`}
+      className="inline-flex rounded border border-border bg-surface-2 font-medium text-text-main whitespace-nowrap"
+      style={{ fontSize: "11px", lineHeight: "16px", padding: "0 5px" }}
+    >
+      {label}
+    </span>
+  );
+}
+
 let providerNameCache = null;
 let providerNodesCache = null;
 
@@ -237,6 +252,7 @@ export default function RequestDetailsTab() {
               <tr className="border-b border-black/5 dark:border-white/5">
                 <th className="text-left p-4 text-sm font-semibold text-text-main">Timestamp</th>
                 <th className="text-left p-4 text-sm font-semibold text-text-main">Model</th>
+                <th className="text-left p-4 text-sm font-semibold text-text-main" style={{ paddingInline: "8px" }} title="Reasoning effort or token budget sent to the provider">Effort</th>
                 <th className="text-left p-4 text-sm font-semibold text-text-main">Provider</th>
                 <th className="text-right p-4 text-sm font-semibold text-text-main">Input Tokens</th>
                 <th className="text-right p-4 text-sm font-semibold text-text-main">Cached</th>
@@ -249,7 +265,7 @@ export default function RequestDetailsTab() {
             <tbody>
               {loading ? (
                 <tr>
-                  <td colSpan="9" className="p-8 text-center text-text-muted">
+                  <td colSpan="10" className="p-8 text-center text-text-muted">
                     <div className="flex items-center justify-center gap-2">
                       <span className="material-symbols-outlined animate-spin text-[20px]">progress_activity</span>
                       Loading...
@@ -258,7 +274,7 @@ export default function RequestDetailsTab() {
                 </tr>
               ) : details.length === 0 ? (
                 <tr>
-                  <td colSpan="9" className="p-8 text-center text-text-muted">
+                  <td colSpan="10" className="p-8 text-center text-text-muted">
                     No request details found
                   </td>
                 </tr>
@@ -274,6 +290,7 @@ export default function RequestDetailsTab() {
                     <td className="max-w-[260px] truncate p-4 font-mono text-sm text-text-main">
                       {detail.model}
                     </td>
+                    <td style={{ paddingInline: "8px" }}>{effortLabel(detail.effort)}</td>
                     <td className="max-w-[180px] truncate p-4 text-sm text-text-main">
                        <span className="font-medium">
                          {getProviderName(detail.provider, providerNameCache)}
@@ -350,6 +367,10 @@ export default function RequestDetailsTab() {
               <div>
                 <span className="text-text-muted">Model:</span>{" "}
                 <span className="text-text-main font-mono">{selectedDetail.model}</span>
+              </div>
+              <div>
+                <span className="text-text-muted">Effort:</span>{" "}
+                {effortLabel(selectedDetail.effort)}
               </div>
               <div>
                 <span className="text-text-muted">Status:</span>{" "}
