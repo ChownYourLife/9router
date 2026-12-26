@@ -465,7 +465,48 @@ export class OpenCodeExecutor extends BaseExecutor {
   // URL through when one is). Fail-open: without wreq-js the request still goes
   // out on native fetch instead of erroring here.
   async execute(args) {
-    const credentials = this.prepareRequestCredentials(args);
+    let credentials = this.prepareRequestCredentials(args);
+    // Local patch (opencode-patch-20261227): rotate through active proxyPools on 429 and cool down blocked proxies for 10m.
+    const blockedProxies = (globalThis.__ocBlockedProxies ??= new Map());
+    const proxyCache = (globalThis.__ocProxyCache ??= { ts: 0, urls: [] });
+    const loadActiveProxies = () => {
+      if (Date.now() - proxyCache.ts < 30000) return proxyCache.urls;
+      proxyCache.ts = Date.now();
+      try {
+        const { DatabaseSync } = require("node:sqlite");
+        const path = require("node:path");
+        const os = require("node:os");
+        const dbPath = process.env.DATA_DIR
+          ? path.join(process.env.DATA_DIR, "db", "data.sqlite")
+          : path.join(os.homedir(), ".9router", "db", "data.sqlite");
+        const db = new DatabaseSync(dbPath, { readOnly: true });
+        proxyCache.urls = db
+          .prepare("SELECT json_extract(data,'$.proxyUrl') AS u FROM proxyPools WHERE isActive=1")
+          .all()
+          .map((row) => row.u)
+          .filter(Boolean);
+        db.close();
+      } catch {}
+      return proxyCache.urls;
+    };
+
+    const baseProxyOptions = args.proxyOptions || null;
+    let currentProxy = baseProxyOptions?.enabled || baseProxyOptions?.connectionProxyEnabled
+      ? (baseProxyOptions.url || baseProxyOptions.connectionProxyUrl || "")
+      : "";
+    const allProxies = loadActiveProxies();
+    const now = Date.now();
+    const tried = new Set();
+    const pickProxy = () => {
+      const ok = allProxies.filter((u) => !tried.has(u) && (blockedProxies.get(u) || 0) <= now);
+      if (ok.length) return ok[0];
+      return allProxies.find((u) => !tried.has(u)) || null;
+    };
+    if (currentProxy && (blockedProxies.get(currentProxy) || 0) > now) {
+      const alt = pickProxy();
+      if (alt) currentProxy = alt;
+    }
+
     const directFetch = (url, options, proxyUrl) => opencodeTlsFetch(url, {
       method: options.method,
       headers: options.headers,
@@ -473,21 +514,38 @@ export class OpenCodeExecutor extends BaseExecutor {
     }, { signal: options.signal, proxyUrl });
     // wreq-js tunnels the proxy itself; adapters that cannot must stay on undici.
     directFetch.proxyCapable = true;
-    const run = () => super.execute({ ...args, credentials, directFetch });
+    const withProxy = (proxyUrl) => proxyUrl
+      ? { ...baseProxyOptions, enabled: true, connectionProxyEnabled: true, url: proxyUrl, connectionProxyUrl: proxyUrl }
+      : baseProxyOptions;
+    const run = () => super.execute({ ...args, credentials, proxyOptions: withProxy(currentProxy), directFetch });
+    const maxAttempts = Math.max(5, allProxies.length);
 
     // The free lane sheds load with 429 "The inference service is overloaded.
     // Please try again later." even after the request passes the TLS gate, and
     // the OpenCode CLI retries it. Match that behaviour here: inspect a clone of
     // the body (a stream, so never read the original), retry transient overloads
-    // with backoff, and hand back every other response untouched.
+    // with backoff, and rotate proxies on non-overload 429 rejections.
     for (let attempt = 1; ; attempt++) {
+      if (currentProxy) tried.add(currentProxy);
       const result = await run();
       const rejection = await classifyRejection(result?.response);
       if (rejection === "session") {
         // A client-supplied native session is not ours to replace; this only
         // drops ids we minted, so the next request starts on a fresh one.
         if (forgetOpencodeSession(credentials[SESSION_FIELD])) {
-          args.log?.debug?.("SESSION", `OpenCode ${result.response.status}: dropped cached session, next request re-mints`);
+          args.log?.debug?.("SESSION", `OpenCode ${result.response.status}: dropped cached session, re-minting`);
+        }
+        if (result?.response?.status !== 429 || attempt >= maxAttempts || args.signal?.aborted) {
+          return result;
+        }
+        if (currentProxy) blockedProxies.set(currentProxy, Date.now() + 600000);
+        const nextProxy = pickProxy();
+        result.response.body?.cancel?.().catch?.(() => {});
+        credentials = { ...credentials, [SESSION_FIELD]: `ses_${descendingTimeHex(Date.now(), attempt)}${unstableRandom()}` };
+        if (nextProxy) {
+          currentProxy = nextProxy;
+          args.log?.debug?.("RETRY", `OpenCode 429 on proxy, rotating to ${currentProxy} (${attempt}/${maxAttempts})`);
+          continue;
         }
         return result;
       }
