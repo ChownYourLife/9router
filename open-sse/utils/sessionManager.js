@@ -84,10 +84,12 @@ export function clearSessionStore() {
     continuationStore.clear();
 }
 
-// Conversation-stable session store: Key = hash(scope+assistant text), Value = { sessionId, lastUsed }
+// Conversation-stable session store: Key = hash(scope+anchor text), Value = { sessionId, lastUsed }
 const assistantSessionStore = new Map();
 const ASSISTANT_MIN_LEN = 50;
-const ASSISTANT_CAP_LEN = 50;
+const ASSISTANT_CAP_LEN = 512;
+const USER_ANCHOR_MIN_LEN = 16;
+const USER_ANCHOR_CAP_LEN = 512;
 const MAX_ASSISTANT_SESSIONS = 5000;
 const MAX_CONTINUATION_SESSIONS = 5000;
 
@@ -161,30 +163,69 @@ export function extractClientSessionId(headers, body, scope = "", conversationOn
 function requestMessages(body) {
     if (Array.isArray(body?.messages)) return body.messages;
     if (Array.isArray(body?.input)) return body.input;
+    if (Array.isArray(body?.request?.contents)) return body.request.contents;
+    if (Array.isArray(body?.contents)) return body.contents;
     return [];
 }
 
-// Accumulate assistant text from OpenAI/Responses-style input/messages (cap-limited)
+function extractItemText(item) {
+    if (!item || typeof item !== "object") return "";
+    if (typeof item.content === "string") return item.content;
+    if (Array.isArray(item.content)) {
+        let out = "";
+        for (const c of item.content) out += c?.text || c?.output || "";
+        return out;
+    }
+    if (Array.isArray(item.parts)) {
+        let out = "";
+        for (const p of item.parts) {
+            if (typeof p?.text === "string" && !p.thought) out += p.text;
+        }
+        return out;
+    }
+    return "";
+}
+
+// Accumulate assistant text from OpenAI/Responses/Gemini messages (cap-limited)
 function accumulateAssistantText(body) {
     const items = requestMessages(body);
     if (!items) return "";
     let text = "";
     for (const item of items) {
-        if (item?.role !== "assistant") continue;
-        if (typeof item.content === "string") text += item.content;
-        else if (Array.isArray(item.content)) {
-            for (const c of item.content) text += c?.text || c?.output || "";
-        }
+        if (item?.role !== "assistant" && item?.role !== "model") continue;
+        text += extractItemText(item);
         if (text.length >= ASSISTANT_CAP_LEN) break;
     }
     return text;
 }
 
-// Stable session id keyed on accumulated assistant text (avoids collision on identical first user prompt)
+// Accumulate first user turn text so threads with similar greetings or first turns stay isolated
+function accumulateFirstUserText(body) {
+    const items = requestMessages(body);
+    if (!items) return "";
+    let text = "";
+    for (const item of items) {
+        if (item?.role !== "user") continue;
+        text += extractItemText(item);
+        if (text.length >= USER_ANCHOR_CAP_LEN) break;
+        if (text.length >= USER_ANCHOR_MIN_LEN) break;
+    }
+    return text;
+}
+
+// Stable session id keyed on accumulated assistant + first-user anchor text
 function assistantTextSessionId(scope, body) {
-    const text = accumulateAssistantText(body);
-    if (text.length < ASSISTANT_MIN_LEN) return null;
-    const hash = sha16(`${scope}:${text.slice(0, ASSISTANT_CAP_LEN)}`);
+    const assistant = accumulateAssistantText(body);
+    const user = accumulateFirstUserText(body);
+    let anchor = "";
+    if (assistant.length >= ASSISTANT_MIN_LEN) {
+        anchor = `a:${assistant.slice(0, ASSISTANT_CAP_LEN)}|u:${user.slice(0, USER_ANCHOR_CAP_LEN)}`;
+    } else if (user.length >= USER_ANCHOR_MIN_LEN) {
+        anchor = `u:${user.slice(0, USER_ANCHOR_CAP_LEN)}`;
+    } else {
+        return null;
+    }
+    const hash = sha16(`${scope}:${anchor}`);
     const existing = assistantSessionStore.get(hash);
     if (existing) {
         existing.lastUsed = Date.now();
@@ -219,6 +260,26 @@ export function resolveSessionIdentity({ headers, body, connectionId, workspaceI
     if (ws) return { sessionId: ws, ephemeral: false };
     if (scope === "kiro") return { sessionId: generateBinaryStyleId(), ephemeral: true };
     return { sessionId: deriveSessionId(connectionId), ephemeral: false };
+}
+
+/**
+ * Resolve a connection-independent session affinity key for sticky account pinning.
+ * Returns null when the request carries neither an explicit client session id nor
+ * enough conversation content to anchor a session safely.
+ */
+export function resolveSessionAffinityKey({ headers, body, scope = "" } = {}) {
+    const client = extractClientSessionId(headers, body, scope);
+    if (client) return client;
+    if (scope === "kiro") return null;
+    const assistant = accumulateAssistantText(body);
+    const user = accumulateFirstUserText(body);
+    if (assistant.length >= ASSISTANT_MIN_LEN) {
+        return `aff:${sha16(`${scope}:a:${assistant.slice(0, ASSISTANT_CAP_LEN)}|u:${user.slice(0, USER_ANCHOR_CAP_LEN)}`)}`;
+    }
+    if (user.length >= USER_ANCHOR_MIN_LEN) {
+        return `aff:${sha16(`${scope}:u:${user.slice(0, USER_ANCHOR_CAP_LEN)}`)}`;
+    }
+    return null;
 }
 
 export function resolveSessionId(opts = {}) {

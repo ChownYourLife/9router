@@ -420,6 +420,43 @@ export async function getKeyUsage(period = "7d", keyId = null) {
   );
 }
 
+async function enrichRowCostBreakdown(row, providerId, model, pricingCache, getPricingForModel, calculateCostBreakdownFromTokens) {
+  if (!row || !model) return;
+  const cacheKey = `${providerId}|${model}`;
+  let pricing;
+  if (pricingCache.has(cacheKey)) {
+    pricing = pricingCache.get(cacheKey);
+  } else {
+    pricing = await getPricingForModel(providerId, model).catch(() => null);
+    pricingCache.set(cacheKey, pricing);
+  }
+  if (!pricing) return;
+  // Aggregate rows sum promptTokens across many requests, so check per-request average
+  // against long_context.threshold rather than the summed total.
+  const avgPrompt = row.requests > 0 ? (row.promptTokens || 0) / row.requests : (row.promptTokens || 0);
+  const useLongContext = pricing.long_context && avgPrompt > pricing.long_context.threshold;
+  const effectivePricing = useLongContext
+    ? { ...pricing, ...pricing.long_context, long_context: undefined }
+    : { ...pricing, long_context: undefined };
+  const breakdown = calculateCostBreakdownFromTokens({
+    prompt_tokens: row.promptTokens || 0,
+    cached_tokens: row.cachedTokens || 0,
+    completion_tokens: row.completionTokens || 0,
+  }, effectivePricing);
+  if (breakdown.total > 0 && row.cost > 0) {
+    // Scale proportionally to the stored request-level total cost so long-context
+    // or cache-creation requests still reconcile exactly with row.cost.
+    const scale = row.cost / breakdown.total;
+    row.inputCost = breakdown.inputCost * scale;
+    row.cachedCost = breakdown.cachedCost * scale;
+    row.outputCost = breakdown.outputCost * scale;
+  } else {
+    row.inputCost = breakdown.inputCost;
+    row.cachedCost = breakdown.cachedCost;
+    row.outputCost = breakdown.outputCost;
+  }
+}
+
 export async function getUsageStats(period = "all", keyId = null) {
   const db = await getAdapter();
 
@@ -712,6 +749,33 @@ export async function getUsageStats(period = "all", keyId = null) {
   }
 
   stats.totalRequests = Object.values(stats.byProvider).reduce((sum, p) => sum + (p.requests || 0), 0);
+
+  // Attach rate-accurate input/cached/output cost breakdown per row so the Costs view
+  // does not misallocate cached tokens at the blended per-token average.
+  try {
+    const [{ getPricingForModel }, { calculateCostBreakdownFromTokens }] = await Promise.all([
+      import("./pricingRepo.js"),
+      import("open-sse/providers/pricing.js"),
+    ]);
+    const reverseNodeNameMap = {};
+    for (const [id, name] of Object.entries(providerNodeNameMap)) {
+      if (name && !reverseNodeNameMap[name]) reverseNodeNameMap[name] = id;
+    }
+    const pricingCache = new Map();
+    const enrichAll = async (map) => {
+      for (const row of Object.values(map || {})) {
+        const providerId = reverseNodeNameMap[row.provider] || row.provider || "";
+        await enrichRowCostBreakdown(row, providerId, row.rawModel, pricingCache, getPricingForModel, calculateCostBreakdownFromTokens);
+      }
+    };
+    await Promise.all([
+      enrichAll(stats.byModel),
+      enrichAll(stats.byAccount),
+      enrichAll(stats.byApiKey),
+      enrichAll(stats.byEndpoint),
+    ]);
+  } catch {}
+
   return stats;
 }
 

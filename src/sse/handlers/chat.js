@@ -6,6 +6,8 @@ import {
   clearAccountError,
   extractApiKey,
   isValidApiKey,
+  setStickySessionConnection,
+  clearStickySessionConnection,
 } from "../services/auth.js";
 import { handleAntigravityQuotaError, clearAntigravityStrikes } from "../services/antigravityQuota.js";
 import { getSettings } from "@/lib/localDb";
@@ -26,7 +28,7 @@ import {
 import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
-import { resolveSessionIdentity } from "open-sse/utils/sessionManager.js";
+import { resolveSessionIdentity, resolveSessionAffinityKey } from "open-sse/utils/sessionManager.js";
 import * as log from "../utils/logger.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { getProjectIdForConnection } from "open-sse/services/projectId.js";
@@ -268,6 +270,11 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
 
   // Extract userAgent from request
   const userAgent = request?.headers?.get("user-agent") || "";
+  const sessionAffinityKey = resolveSessionAffinityKey({
+    headers: clientRawRequest?.headers,
+    body,
+    scope: provider,
+  });
 
   // Try with available accounts (fallback on errors)
   const excludeConnectionIds = new Set();
@@ -276,7 +283,10 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
   let lastHeaders = null;
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model });
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, {
+      requestedModel: requestedModel || model,
+      sessionKey: sessionAffinityKey,
+    });
 
     // All accounts unavailable
     if (!credentials || credentials.allRateLimited) {
@@ -355,13 +365,21 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
         });
       },
       onRequestSuccess: async () => {
+        if (sessionAffinityKey && typeof setStickySessionConnection === "function") {
+          setStickySessionConnection(provider, sessionAffinityKey, credentials.connectionId, model);
+        }
         await clearAccountError(credentials.connectionId, credentials, model);
         // "Consecutive" strikes: a success clears the breaker for this pair.
         clearAntigravityStrikes(credentials.connectionId, model);
       }
     });
 
-    if (result.success) return result.response;
+    if (result.success) {
+      if (sessionAffinityKey && typeof setStickySessionConnection === "function") {
+        setStickySessionConnection(provider, sessionAffinityKey, credentials.connectionId, model);
+      }
+      return result.response;
+    }
 
     // A request-scoped Claude failure (model-level 429, entitlement refusal,
     // transport error) belongs to this request. Rotating accounts or cooling
@@ -389,6 +407,9 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
       : (await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model, resetsAtMs)).shouldFallback;
 
     if (shouldFallback) {
+      if (sessionAffinityKey && typeof clearStickySessionConnection === "function") {
+        clearStickySessionConnection(provider, sessionAffinityKey, model);
+      }
       log.warn("FALLBACK", `⇄ ACC:${credentials.connectionName} UNAVAILABLE (${result.status}) → NEXT ACCOUNT`);
       excludeConnectionIds.add(credentials.connectionId);
       lastError = result.error;

@@ -662,15 +662,13 @@ export function formatCost(cost) {
 }
 
 /**
- * Calculate cost from tokens and pricing
+ * Calculate cost breakdown (input, cached, output) and total from tokens and pricing.
  * @param {object} tokens
  * @param {object} pricing
- * @returns {number} cost in dollars
+ * @returns {{ inputCost: number, cachedCost: number, outputCost: number, total: number }}
  */
-export function calculateCostFromTokens(tokens, pricing) {
-  if (!tokens || !pricing) return 0;
-
-  let cost = 0;
+export function calculateCostBreakdownFromTokens(tokens, pricing) {
+  if (!tokens || !pricing) return { inputCost: 0, cachedCost: 0, outputCost: 0, total: 0 };
 
   const inputTokens = tokens.prompt_tokens || tokens.input_tokens || 0;
   const cachedTokens = tokens.cached_tokens || tokens.cache_read_input_tokens || 0;
@@ -686,18 +684,17 @@ export function calculateCostFromTokens(tokens, pricing) {
     ? { ...pricing, ...longContext }
     : pricing;
 
-  cost += nonCachedInput * (rates.input / 1000000);
-
-  if (cachedTokens > 0) {
-    cost += cachedTokens * ((rates.cached || rates.input) / 1000000);
-  }
+  let inputCost = nonCachedInput * (rates.input / 1000000);
+  const cachedCost = cachedTokens > 0
+    ? cachedTokens * ((rates.cached || rates.input) / 1000000)
+    : 0;
 
   const outputTokens = tokens.completion_tokens || tokens.output_tokens || 0;
-  cost += outputTokens * (rates.output / 1000000);
+  let outputCost = outputTokens * (rates.output / 1000000);
 
   const reasoningTokens = tokens.reasoning_tokens || 0;
   if (reasoningTokens > 0) {
-    cost += reasoningTokens * ((rates.reasoning || rates.output) / 1000000);
+    outputCost += reasoningTokens * ((rates.reasoning || rates.output) / 1000000);
   }
 
   if (cacheCreationTokens > 0) {
@@ -705,9 +702,24 @@ export function calculateCostFromTokens(tokens, pricing) {
     // the 5-minute rate. The 1h count is a subset of cache_creation_input_tokens.
     const oneHour = Math.min(cacheCreationTokens, tokens.cache_creation_1h_input_tokens || 0);
     const fiveMinute = cacheCreationTokens - oneHour;
-    cost += fiveMinute * ((rates.cache_creation || rates.input) / 1000000);
-    cost += oneHour * ((rates.cache_creation_1h || rates.input * 2) / 1000000);
+    inputCost += fiveMinute * ((rates.cache_creation || rates.input) / 1000000);
+    inputCost += oneHour * ((rates.cache_creation_1h || rates.input * 2) / 1000000);
   }
 
-  return cost;
+  return {
+    inputCost,
+    cachedCost,
+    outputCost,
+    total: inputCost + cachedCost + outputCost,
+  };
+}
+
+/**
+ * Calculate cost from tokens and pricing
+ * @param {object} tokens
+ * @param {object} pricing
+ * @returns {number} cost in dollars
+ */
+export function calculateCostFromTokens(tokens, pricing) {
+  return calculateCostBreakdownFromTokens(tokens, pricing).total;
 }

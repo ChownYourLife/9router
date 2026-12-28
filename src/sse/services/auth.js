@@ -15,6 +15,63 @@ const RATE_LIMIT_RECOVERY = {
   claude: recoverClaudeRateLimitLocks,
 };
 
+// Session-to-connection affinity store: keeps multi-turn conversations pinned to
+// the same provider account (avoiding prompt-cache eviction on A->B->A bounces).
+const SESSION_AFFINITY_TTL_MS = 30 * 60 * 1000;
+const SESSION_AFFINITY_MAX_ENTRIES = 5000;
+const sessionConnectionAffinity = new Map();
+
+const affinityCleanupInterval = setInterval(() => {
+  const now = Date.now();
+  for (const [key, entry] of sessionConnectionAffinity) {
+    if (now - entry.lastUsed > SESSION_AFFINITY_TTL_MS) {
+      sessionConnectionAffinity.delete(key);
+    }
+  }
+}, 5 * 60 * 1000);
+if (affinityCleanupInterval.unref) affinityCleanupInterval.unref();
+
+function affinityKey(providerId, sessionKey, model) {
+  return `${providerId}|${model || "*"}|${sessionKey}`;
+}
+
+export function getStickySessionConnection(provider, sessionKey, model = null) {
+  if (!sessionKey) return null;
+  const providerId = resolveProviderId(provider);
+  const key = affinityKey(providerId, sessionKey, model);
+  const entry = sessionConnectionAffinity.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.lastUsed > SESSION_AFFINITY_TTL_MS) {
+    sessionConnectionAffinity.delete(key);
+    return null;
+  }
+  entry.lastUsed = Date.now();
+  sessionConnectionAffinity.delete(key);
+  sessionConnectionAffinity.set(key, entry);
+  return entry.connectionId;
+}
+
+export function setStickySessionConnection(provider, sessionKey, connectionId, model = null) {
+  if (!sessionKey || !connectionId || connectionId === "noauth") return;
+  const providerId = resolveProviderId(provider);
+  const key = affinityKey(providerId, sessionKey, model);
+  sessionConnectionAffinity.delete(key);
+  if (sessionConnectionAffinity.size >= SESSION_AFFINITY_MAX_ENTRIES) {
+    sessionConnectionAffinity.delete(sessionConnectionAffinity.keys().next().value);
+  }
+  sessionConnectionAffinity.set(key, { connectionId, lastUsed: Date.now() });
+}
+
+export function clearStickySessionConnection(provider, sessionKey, model = null) {
+  if (!sessionKey) return;
+  const providerId = resolveProviderId(provider);
+  sessionConnectionAffinity.delete(affinityKey(providerId, sessionKey, model));
+}
+
+export function clearAllStickySessionConnections() {
+  sessionConnectionAffinity.clear();
+}
+
 // Mutex to prevent race conditions during account selection
 let selectionMutex = Promise.resolve();
 
@@ -63,6 +120,7 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
     ? excludeConnectionIds
     : (excludeConnectionIds ? new Set([excludeConnectionIds]) : new Set());
   const preferredConnectionId = options?.preferredConnectionId || null;
+  const sessionKey = options?.sessionKey || null;
   const requestedModel = options?.requestedModel || model;
   const requiredAuthType = options?.authType;
   // Acquire mutex to prevent race conditions
@@ -195,6 +253,16 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
       connection = availableConnections.find((c) => c.id === preferredConnectionId);
       if (connection) {
         log.info("AUTH", `${provider} | pinned to ${connection.id?.slice(0, 8)} (${connection.name || connection.email || "unnamed"})`);
+      }
+    }
+    // Keep active sessions pinned to their last healthy account to preserve upstream prompt cache.
+    if (!connection && sessionKey) {
+      const stickyConnId = getStickySessionConnection(providerId, sessionKey, model);
+      if (stickyConnId) {
+        connection = availableConnections.find((c) => c.id === stickyConnId);
+        if (connection) {
+          log.debug("AUTH", `${provider} | session sticky ${connection.id?.slice(0, 8)} (${connection.name || connection.email || "unnamed"})`);
+        }
       }
     }
     if (connection) {
